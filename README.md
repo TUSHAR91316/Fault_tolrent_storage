@@ -1,9 +1,8 @@
-# 💾 Fault-Tolerant, AI-Secure & Enterprise Distributed Storage System
+# 💾 FaultTolerant Storage v2.0 — "Autonomous Zero-Trust Data Mesh"
 
-### 🧠 Course: 21CSE479T — Fault Tolerant Systems
-### 👨‍💻 Developed by: Tushar
+> **Course:** 21CSE479T — Fault Tolerant Systems &nbsp;|&nbsp; **Maintainer:** Tushar &nbsp;|&nbsp; **Version:** 2.0.0
 
-[![Python Package](https://img.shields.io/badge/Python-Package%20v1.0.0-blue.svg)](https://python.org)
+[![Python Package](https://img.shields.io/badge/Python-Package%20v2.0.0-blue.svg)](https://python.org)
 [![Flask](https://img.shields.io/badge/Flask-Microframework-black.svg)](https://flask.palletsprojects.com/)
 [![Docker Multi-Stage](https://img.shields.io/badge/Docker-Multi--Stage-2496ED.svg)](https://docker.com)
 [![Redis](https://img.shields.io/badge/Redis-Cache--Broker-DC382D.svg)](https://redis.io)
@@ -15,134 +14,228 @@
 
 ## 📖 Overview
 
-The **Fault-Tolerant & AI-Secure File Storage System** is an enterprise-grade distributed storage engine providing **low-overhead data persistence, high availability, automated self-healing, Zero-Trust encryption, Reed-Solomon Erasure Coding, and real-time AI threat intelligence**.
+**FaultTolerant Storage** is an enterprise-grade distributed storage engine rebuilt for v2 as a **content-addressed, deduplicated, chunked data mesh**.
 
-The repository is fully packaged as a distribution-ready Python package (`fault-tolerant-storage` v1.0.0) and features multi-stage security-hardened Docker containers.
+| v1 (Phase 4) | v2.0 (this release) |
+|---|---|
+| Monolithic whole-file blobs | Content-defined chunks (FastCDC) with global dedup across files & versions |
+| Single-blob AES-GCM envelope | Per-chunk AES-256-GCM bound to (key-id, content hash) via HKDF |
+| Reed-Solomon K=2/M=1, byte-loop decode (~0.50 s/64 KB) | Vectorized GF(256) Reed-Solomon (~50–150× faster), generic K+M |
+| Write success with ≥1 shard (silent data loss) | Quorum writes (≥ K shards) with alternate-node failover & rollback |
+| Demo-grade security (plaintext keys, anonymous→Admin) | Zero-trust: hashed API keys, strict mode, Auditor role, HMAC-signed node traffic, online key rotation |
+| No delete / GC / audit | Reference-counted delete + GC, tamper-evident hash-chained audit log |
+| AI: ephemeral synthetic models, toy threat scan | AI 2.0: versioned model registry, multi-signal threat engine, drift detection + explainable anomalies |
+| Hand-rolled counters | Histogram-capable metrics + SSE events + `/stats` / `/audit` / `/auth/whoami` |
 
----
-
-## ✨ Enterprise Features & Architectural Capabilities
-
-| Capability | Category | Technical Description |
-| :--- | :--- | :--- |
-| 🧩 **Reed-Solomon Erasure Coding** | Storage Efficiency | Splits payloads into $K=2$ Data shards + $M=1$ Parity shard. Cuts storage overhead from **300% to 150%** while surviving any single node crash with zero data loss. |
-| 🔐 **Zero-Trust AES-256-GCM Encryption** | Security | 256-bit AES-GCM payload encryption at the coordinator layer before shard generation. Storage nodes store only ciphertext. Authenticated tags ensure cryptographic tamper-resistance. |
-| 📦 **PyPI Package & CLI Entrypoints** | Distribution | Installable Python package exposing CLI binaries: `fts-coordinator`, `fts-node`, and `fts-analyzer`. |
-| 🐳 **Multi-Stage Docker Builds** | Security & DevOps | Production multi-stage Dockerfiles with non-root security users (`appuser:appgroup`), container `HEALTHCHECK`s, and minimal layer footprints. |
-| 🔑 **RBAC & API Key Authorization** | Access Control | Role-Based Access Control enforcing `Admin` (`admin-secret-key-99`), `Writer` (`writer-secret-key-55`), and `Reader` (`reader-secret-key-11`) roles via `X-API-Key` HTTP headers. |
-| 📊 **Prometheus Observability** | Monitoring | Standardized `/metrics` exposition endpoints across Coordinator (:5000), Storage Nodes (:5100), and AI-Analyzer (:5200) for Grafana/Prometheus scraping. |
-| 🧠 **Hybrid Ensembled AI (Pattern 3)** | Machine Learning | Pairs pre-trained cloud benchmarks (`global_model`) with local node metrics (`local_model`) via weighted scoring for Isolation Forest failure prediction and Linear Regression latency estimation. |
-| ⚡ **Online Incremental Learning (Pattern 2)** | Machine Learning | Uses stateless `HashingVectorizer` and `MultinomialNB.partial_fit()` to dynamically learn clean/suspicious document signatures from upload feedback in real time. |
-| 🩺 **Automated Self-Healing** | Resilience | Background monitor reconstructs missing/corrupted shards on recovered nodes using Reed-Solomon equations. |
-| 🚀 **RAM Hot-Data Tiering** | Performance | Promotes high-frequency requested files to RAM cache with LRU eviction bounds (`MAX_RAM_CACHE_ITEMS = 100`). |
+The system remains **fully backward compatible**: v1 legacy files (single-blob rows) keep working, and the v1 test suites (`tests/test_enterprise_phase4.py`, `ai/test_hybrid.py`) still pass unmodified.
 
 ---
 
-## 🏗️ System Architecture
+## ✨ v2.0 Capabilities
+
+### Storage Engine 2.0
+- **Content-defined chunking** (FastCDC-lite, deterministic GEAR table): shift-resistant, reproducible chunk boundaries → dedup works across files, versions, and even shift-modified content.
+- **Global content-addressed dedup**: chunks keyed by SHA-256(plaintext); stored once, reference-counted, garbage-collected on delete.
+- **Per-chunk AEAD encryption**: AES-256-GCM under a HKDF-SHA256 key bound to `(key-id, content-hash)`; nonce + AAD prevent tampering.
+- **Vectorized Reed-Solomon (K+M)**: GF(256) numpy implementation byte-identical to `reedsolo` shards; fast erasure solve with `reedsolo` error-correction fallback.
+- **Quorum writes**: a chunk is committed only when ≥ K shards land; alternate-node placement + rollback on failure (fixes v1's silent data-loss bug).
+- **Chunk-level self-healing**: on node recovery, verifies assigned shards exist and refills under-replicated chunks.
+- **Online key rotation / rekey**: shard IDs embed the key id, so rotation never overwrites live data; old shards are GC'd after commit.
+- **Delete + GC**: reference-counted chunks; `DELETE /files/<id>` frees zero-ref chunks and promotes the next version.
+
+### Zero-Trust 2.0
+- **Hashed API-key registry** (plaintext never stored); `Admin`, `Writer`, `Reader`, `Auditor` roles.
+- **Strict-auth mode** (`FTS_STRICT_AUTH=1`): missing key → 401 (off by default for v1 UI compatibility).
+- **HMAC-SHA256 signed coordinator↔node requests** with timestamp skew + nonce replay protection (`FTS_CLUSTER_SECRET`).
+- **Tamper-evident audit log**: hash-chained SQLite log (`entry_hash = SHA-256(prev_hash ‖ …)`); `/audit` + `/audit/verify`.
+
+### AI 2.0 (MLOps-grade)
+- **Multi-signal threat engine**: regex rules (SQLi, XSS, command injection, reverse shell, ransomware notes, webshells), base64 de-obfuscation, ELF/PE/Mach-O/PDF magic bytes, Shannon entropy, plus the online incremental NB classifier — all combined into an explainable noisy-OR risk score.
+- **Versioned model registry** (`joblib` + SHA-256 checksums): models persist across restarts (`FTS_MODEL_DIR`).
+- **Drift detection**: live telemetry window vs. baseline statistics; `drift_index` + per-feature z-scores; optional auto-retrain (`FTS_AUTO_RETRAIN=1`).
+- **Explainable anomalies**: `FailurePredictor.explain()` returns top drivers with z-scores, surfaced in health alerts.
+- **Bounded volumetric detector** + fixed hot-tier promotion (RAM cache bounded by items **and** bytes).
+
+### Observability & API
+- Histogram-capable Prometheus metrics (`http_request_duration_seconds`, dedup, quorum, self-healing, key rotation, audit, drift).
+- `/stats` (dedup ratio, logical vs physical bytes), `/audit`, `/audit/verify`, `/auth/whoami`, `/events` (SSE).
+- New admin endpoints: `/admin/keys`, `/admin/keys/rotate`, `/admin/rekey`, `/admin/gc`, `/clear-security-blocks`.
+
+---
+
+## 🏗️ Architecture
 
 ```text
-                                  ┌──────────────────┐
-                                  │  Client Browser  │
-                                  └────────┬─────────┘
-                                           │ (HTTP Requests + X-API-Key)
-                                           ▼
-                                  ┌──────────────────┐
-                                  │   Coordinator    │
-                                  │  (AES-256-GCM &  │
-                                  │  Erasure Coding) │
-                                  └────────┬─────────┘
-          ┌────────────────────────────────┼────────────────────────────────┐
-          │ (Shard 0)                      │ (Shard 1)                      │ (Parity Shard 2)
-          ▼                                ▼                                ▼
-    ┌───────────┐                    ┌───────────┐                    ┌───────────┐
-    │  Node 1   │                    │  Node 2   │                    │  Node 3   │
-    └─────┬─────┘                    └─────┬─────┘                    └─────┬─────┘
-          │                                │                                │
-          └──────────────────────┐         │         ┌──────────────────────┘
-                                 │         │         │ (Publishes Telemetry & Events)
-                                 ▼         ▼         ▼
-                            ┌─────────────────────────────┐
-                            │    Redis Message Broker     │
-                            └──────────────┬──────────────┘
-                                           │ (Subscribes to Channels)
-                                           ▼
-                            ┌─────────────────────────────┐
-                            │     AI-Analyzer Daemon      │
-                            │   (Ensembled ML Models &    │
-                            │   Incremental Learning)     │
-                            └─────────────────────────────┘
+                           ┌──────────────────────────────────────────┐
+         Client / UI ─────▶│  Coordinator (5000)                      │
+         (X-API-Key)        │  ├─ RBAC + strict auth + audit hash chain│
+                           │  ├─ Storage Engine v2: chunked dedup     │
+                           │  │    per-chunk AES-GCM, vectorized RS   │
+                           │  │    quorum writes, self-healing, rekey │
+                           │  ├─ HMAC-signed client to nodes          │
+                           │  └─ /stats, /audit, /events, /auth/whoami│
+                           └───────────┬──────────────┬───────────────┘
+                                       │ signed shard ops │
+              ┌────────────────────────┘  └──────────────────────────┐
+              ▼                                                      ▼
+        ┌─────────────┐                                        ┌─────────────┐
+        │ Node 1      │                                        │ Node 2 … N  │
+        │ (5100)      │   HMAC verify + replay cache           │  (5100)     │
+        │ shard disk  │                                        │             │
+        │ + RAM tier  │                                        │             │
+        └──────┬──────┘                                        └──────┬──────┘
+               │ telemetry every 5s                                  │
+               └──────────────────────┬──────────────────────────────┘
+                                      ▼
+                              ┌───────────────┐
+                              │   Redis 7     │  pub/sub + hot state
+                              └───────┬───────┘
+                                      ▼
+                              ┌───────────────┐
+                              │ AI Analyzer   │  threat engine, models,
+                              │   (5200)      │  drift, registry
+                              └───────────────┘
 ```
+
+---
+
+## 🚀 Quick Start
+
+### Option A — Docker Compose (recommended)
+
+```bash
+# Dev (single command)
+docker compose up --build
+
+# Prod (hardened, healthchecks, log rotation, Redis persistence)
+docker compose -f docker-compose.prof.yml up --build -d
+
+# With optional observability (Prometheus + Grafana)
+docker compose -f docker-compose.prod.yml --profile observability up --build
+```
+
+Services:
+- Coordinator UI: `http://localhost:5000`
+- Coordinator metrics: `http://localhost:5000/metrics`
+- Node metrics: `http://localhost:5101/metrics` … `5103`
+- AI Analyzer: `http://localhost:5200` (`/health`, `/status`, `/drift`, `/models`, `/analyze`)
+
+Enable strict auth / real cluster secret in prod:
+```bash
+export FTS_CLUSTER_SECRET="<strong-random-secret>"
+export FTS_STRICT_AUTH=1
+docker compose -f docker-compose.prod.yml up -d
+```
+
+### Option B — Python package
+
+```bash
+pip install -e .
+fts-coordinator   # port 5000
+fts-node          # port 5100 (run 3× with different PORT/NODE_URL)
+fts-analyzer      # port 5200
+```
+
+All services honor `FTS_DATA_DIR` (default `/data`) so you can run locally without Docker.
+
+---
+
+## 🔐 Security Model
+
+| Layer | Mechanism |
+|---|---|
+| Client→Coordinator | API key (`X-API-Key`); RBAC; strict mode optional |
+| Coordinator→Node | HMAC-SHA256 signed requests (`FTS_CLUSTER_SECRET`), timestamp skew + nonce replay cache |
+| Data at rest | Per-chunk AES-256-GCM; key derived via HKDF(key-id, content hash) |
+| Key management | Env key ring `FTS_KEY_RING` (`kid:secret;…`); online rotation at `/admin/keys/rotate` |
+| Audit | Hash-chained append-only log; `/audit/verify` detects insertion/deletion/modification |
+
+> **Dedup trade-off:** content-addressed dedup necessarily reveals *whether* a chunk exists (standard for deduplicating stores). Confidentiality of chunk *contents* is preserved because each unique chunk has a single per-chunk encrypted copy.
+
+---
+
+## 🧪 Testing
+
+```bash
+# Legacy v1 suites (must still pass)
+python tests/test_enterprise_phase4.py
+python ai/test_hybrid.py
+
+# v2 next-gen unit suite
+python -m pytest tests/ -q
+```
+
+CI (`.github/workflows/release.yml`) runs all three on every push/PR and on tags (`v*`).
+
+---
+
+## 🔧 Configuration
+
+| Variable | Services | Default | Purpose |
+|---|---|---|---|
+| `FTS_DATA_DIR` | coord, node | `/data` | Data directory |
+| `PORT` | node | `5100` | Listen port |
+| `NODE_URLS` / `NODE_URL` | coord, node | see compose | Node endpoints |
+| `REDIS_HOST`/`PORT` | all | `localhost`/`6379` | Redis (optional; graceful degrade) |
+| `FTS_CLUSTER_SECRET` | coord, node | *(off)* | HMAC signing between services |
+| `FTS_STRICT_AUTH` | coord | `0` | `1` = require API key on every write |
+| `FTS_KEY_RING` / `FTS_ACTIVE_KID` | coord | `k1 = SHA-256(master)` | Key ring for chunk encryption |
+| `FTS_API_KEYS` | coord | demo keys | `Role:key;…` (hashed) |
+| `FTS_K` / `FTS_M` | coord | `2` / `1` | Reed-Solomon data + parity shards |
+| `FTS_DEDUP` | coord | `1` | `0` = legacy single-blob path |
+| `FTS_CHUNK_MIN/AVG/MAX` | coord | `16384` / `65536` / `262144` | FastCDC chunk sizing |
+| `FTS_MAX_UPLOAD_BYTES` | coord | `0` (unlimited) | Upload size cap |
+| `AI_ANALYZER_URL` | coord | `http://ai-analyzer:5200` | AI proxy target |
+| `MAX_RAM_CACHE_ITEMS`/`BYTES` | node | `100` / `256 MiB` | RAM hot-tier bounds |
+| `FTS_MODEL_DIR` | ai | `/data/models` | Model registry persistence |
+| `FTS_DRIFT_THRESHOLD` | ai | `1.0` | Drift z-score threshold |
+| `FTS_AUTO_RETRAIN` | ai | `0` | Auto-retrain on drift |
+| `FTS_THREAT_THRESHOLD` | ai | `0.6` | Malicious risk-score cutoff |
 
 ---
 
 ## 📂 Project Structure
 
-```text
+```
 fault_tolerant_storage/
-├── pyproject.toml           # PyPI package configuration & CLI entrypoints
-├── setup.py                 # Setuptools package builder
-├── docker-compose.yml       # Standard multi-container compose
-├── docker-compose.prod.yml  # Production compose with healthchecks & log rotation
-├── scripts/
-│   ├── build_release.bat    # Windows release build script
-│   └── build_release.sh     # Linux/macOS release build script
-├── ai/
-│   ├── Dockerfile           # Multi-stage production Dockerfile
-│   ├── requirements.txt
-│   ├── models.py            # Ensembled & Incremental ML models (Pattern 2 & 3)
-│   ├── analyzer.py          # Subscriber, Flask diagnostics, Prometheus /metrics
-│   └── test_hybrid.py       # Hybrid AI model unit verification script
 ├── coordinator/
-│   ├── app.py               # Coordinator REST API, SQLite WAL, Erasure & Encryption pipelines
-│   ├── security_ec.py       # Zero-Trust AES-256-GCM, Reed-Solomon K+M Sharding, RBAC
-│   ├── metrics.py          # Prometheus exposition metrics exporter
-│   ├── Dockerfile           # Multi-stage production Dockerfile
-│   └── templates/           # Real-time Security Dashboard UI
+│   ├── app.py              # v2 coordinator API + storage engine wiring
+│   ├── storage_engine.py   # chunked dedup, quorum, read/repair/delete/rekey/stats
+│   ├── security_ec.py      # key ring, vectorized RS, chunk AEAD, hashed keys, signing
+│   ├── audit.py            # tamper-evident hash-chained audit log
+│   ├── metrics.py          # histogram-capable Prometheus exporter
+│   ├── chunker.py          # FastCDC content-defined chunking
+│   ├── Dockerfile          # multi-stage, non-root, healthchecked
+│   └── templates/index.html # Dashboard 2.0 (XSS-safe, SSE, analytics, audit)
 ├── node/
-│   ├── app.py               # Node shard storage, RAM hot-tiering, Prometheus /metrics
-│   ├── Dockerfile           # Multi-stage production Dockerfile
+│   ├── app.py              # shard store + RAM tier + signing middleware + DELETE
+│   ├── security.py         # HMAC verification + replay cache
+│   ├── Dockerfile
 │   └── requirements.txt
-└── tests/
-    └── test_enterprise_phase4.py  # Phase 4 end-to-end integration test suite
+├── ai/
+│   ├── analyzer.py         # subscriber, threat engine, registry, drift, endpoints
+│   ├── models.py           # FailurePredictor.explain, bounded detector, baseline stats
+│   ├── threat_engine.py    # multi-signal explainable threat detection
+│   ├── mlops.py            # versioned model registry + drift detector
+│   ├── Dockerfile
+│   └── requirements.txt
+├── tests/
+│   ├── test_enterprise_phase4.py   # v1 legacy (unchanged, still passes)
+│   ├── test_hybrid.py              # v1 AI (unchanged, still passes)
+│   └── test_nextgen_unit.py        # v2 unit suite (23 tests)
+├── docker-compose.yml / docker-compose.prod.yml
+├── pyproject.toml            # v2.0.0
+├── scripts/build_release.{sh,bat}
+└── plan.md                   # full v2.0 design record
 ```
 
 ---
 
-## 🚀 Installation & Deployment
+## 📋 Roadmap / What Changed from v1
 
-### Option A: Local Python Package Installation
-Install the package directly using `pip`:
-```bash
-pip install -e .
-```
-Exposed CLI commands:
-- `fts-coordinator`: Launches the Coordinator REST Service
-- `fts-node`: Launches a Storage Node Service
-- `fts-analyzer`: Launches the AI Analyzer Subsystem
+See `plan.md` for the full implementation contract (milestones M0–M6, risk register, definition of done). Highlights fixed vs. v1:
 
-### Option B: Docker Production Cluster Deployment
-1. **Launch using Production Compose:**
-   ```bash
-   docker compose -f docker-compose.prod.yml up --build -d
-   ```
-2. **Build Docker Release Images:**
-   - On Windows: `scripts\build_release.bat`
-   - On Linux/macOS: `./scripts/build_release.sh`
+- **B1** upload no longer succeeds without quorum; **B2** recovery resolves nodes by hostname and verifies shard presence; **B3** vectorized RS decode (~0.001 s vs 0.50 s per 64 KB); **B4** chunking + dedup + size cap; **B5** delete + GC; **B6** hashed keys + strict mode + Auditor; **B7** signed node traffic + filename sanitization; **B8** audit log; **B9** hot-tier promotion wired; **B10** bounded rate detector; **B11–B12** model registry + multi-signal threat engine; **B13** non-fatal Redis; **B14** histograms; **B15** dashboard rewrite (no XSS, no `localhost:5200` browser call, real response fields).
 
-### Access Points:
-- 🖥️ **Web Dashboard:** [http://localhost:5000](http://localhost:5000)
-- 📊 **Coordinator Metrics:** [http://localhost:5000/metrics](http://localhost:5000/metrics)
-- 🧠 **AI Metrics:** [http://localhost:5200/metrics](http://localhost:5200/metrics)
-- 💾 **Node 1 Metrics:** [http://localhost:5100/metrics](http://localhost:5100/metrics)
-
----
-
-## 🧪 Verification & Integration Testing
-
-```bash
-# Run Enterprise Phase 4 Tests
-python tests/test_enterprise_phase4.py
-
-# Run Hybrid AI Tests
-python ai/test_hybrid.py
-```
+### Future work (post-v2.0)
+Streaming multipart uploads, coordinator HA (Raft), mTLS between services, S3-compatible gateway + `fts` CLI, per-tenant keys/quotas, compression before encryption, external audit anchoring.

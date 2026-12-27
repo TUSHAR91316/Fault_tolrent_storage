@@ -1,10 +1,25 @@
 import time
 import threading
+import os
 import numpy as np
 from sklearn.ensemble import IsolationForest
 from sklearn.linear_model import LinearRegression
 from sklearn.feature_extraction.text import HashingVectorizer
 from sklearn.naive_bayes import MultinomialNB
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except Exception:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except Exception:
+        return default
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Predictive Node Failure Model (Ensembled Isolation Forests - Pattern 3)
@@ -13,6 +28,7 @@ class FailurePredictor:
     def __init__(self):
         self.global_model = None
         self.local_model  = None
+        self.baseline_stats = {}   # feature -> {mean, std} for drift detection
         # FIX Bug 5: guard concurrent train_baseline() calls from multiple threads
         self._train_lock  = threading.Lock()
 
@@ -34,6 +50,14 @@ class FailurePredictor:
 
             self.global_model = IsolationForest(contamination=0.01, random_state=42)
             self.global_model.fit(global_data)
+
+            # capture baseline statistics for drift detection
+            self.baseline_stats = {
+                "cpu": {"mean": float(global_cpu.mean()), "std": float(global_cpu.std())},
+                "ram": {"mean": float(global_ram.mean()), "std": float(global_ram.std())},
+                "disk": {"mean": float(global_disk.mean()), "std": float(global_disk.std())},
+                "latency": {"mean": float(global_latency.mean()), "std": float(global_latency.std())},
+            }
 
             # 2. Local Baseline (1,000 metrics representing local node starting profile)
             local_cpu     = np.random.uniform(5.0, 50.0, 1000)
@@ -66,6 +90,28 @@ class FailurePredictor:
         ensemble_threshold = 0.6 * global_threshold + 0.4 * local_threshold
 
         return ensemble_score < ensemble_threshold
+
+    def explain(self, cpu, ram, disk, latency):
+        """Return anomaly verdict plus per-feature z-scores against baseline."""
+        is_anomaly = self.predict_anomaly(cpu, ram, disk, latency)
+        features = {}
+        for name, value, stats in (("cpu", cpu, self.baseline_stats.get("cpu", {})),
+                                   ("ram", ram, self.baseline_stats.get("ram", {})),
+                                   ("disk", disk, self.baseline_stats.get("disk", {})),
+                                   ("latency", latency, self.baseline_stats.get("latency", {}))):
+            bm = stats.get("mean", 0.0); bs = stats.get("std", 0.0) + 1e-9
+            features[name] = {
+                "value": float(value),
+                "baseline_mean": round(float(bm), 4),
+                "baseline_std": round(float(bs), 4),
+                "z": round(abs(float(value) - bm) / bs, 4),
+            }
+        top = sorted(features.items(), key=lambda kv: -kv[1]["z"])[:3]
+        return {
+            "is_anomaly": bool(is_anomaly),
+            "features": features,
+            "top_drivers": [{"feature": k, "z": v["z"]} for k, v in top],
+        }
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 2. Intelligent Load Balancing Model (Ensembled Regressions - Pattern 3)
@@ -214,17 +260,27 @@ class AccessAnomalyDetector:
     def __init__(self):
         self.history      = {}
         self.history_lock = threading.Lock()
-        self.TIME_WINDOW  = 10.0   # seconds
-        self.THRESHOLD    = 15     # requests per window
+        self.TIME_WINDOW  = _env_float("FTS_RATE_WINDOW", 10.0)
+        self.THRESHOLD    = _env_int("FTS_RATE_THRESHOLD", 15)
+        self.MAX_IPS      = _env_int("FTS_RATE_MAX_IPS", 10000)
 
     def record_access_and_check(self, ip: str) -> bool:
         """Records access from IP and returns True if suspicious rate burst is detected."""
         with self.history_lock:
             now = time.time()
             if ip not in self.history:
+                # enforce IP cap: evict the oldest-stale IP when full
+                if len(self.history) >= self.MAX_IPS:
+                    self.history.pop(next(iter(self.history)))
                 self.history[ip] = []
             self.history[ip].append(now)
             self.history[ip] = [t for t in self.history[ip] if now - t <= self.TIME_WINDOW]
+            # prune IPs with no recent activity once in a while
+            if len(self.history) > self.MAX_IPS // 2:
+                stale = [k for k, v in self.history.items()
+                         if not v or now - v[-1] > self.TIME_WINDOW]
+                for k in stale[: max(1, len(stale) // 2)]:
+                    self.history.pop(k, None)
             return len(self.history[ip]) > self.THRESHOLD
 
     def record_and_check(self, ip: str) -> bool:

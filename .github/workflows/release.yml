@@ -31,6 +31,10 @@ jobs:
           python tests/test_enterprise_phase4.py
           python ai/test_hybrid.py
 
+      - name: Run Next-Gen Unit Tests
+        run: |
+          python -m pytest tests/ -q
+
       - name: Build PyPI Package Artifacts
         run: |
           python -m build

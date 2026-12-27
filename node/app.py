@@ -1,46 +1,76 @@
 """
-Node Service — Fault-Tolerant File Storage System
-Upgrades implemented:
-  4. SQLite Metadata (thread-safe, atomic writes)
-  5. SHA256 File Integrity Verification on retrieve
-  6. File Versioning metadata support
-  7. Redis integration for Telemetry stream and Intelligent caching (RAM hot-tiering)
+Node Service — FaultTolerant Storage v2.
+
+Per-node shard store with:
+  * SQLite metadata + SHA-256 integrity verification on retrieve
+  * RAM hot-tiering (LRU, bounded by item count AND bytes)
+  * Telemetry publishing to Redis
+  * HMAC-signed inbound requests from the coordinator (FTS_CLUSTER_SECRET)
+  * DELETE /store/<shard_id> for GC / rekey cleanup
+  * Env-driven data dir and port for testability
 """
+from __future__ import annotations
 
 from flask import Flask, request, jsonify, send_file, Response
-import os, sqlite3, hashlib, threading, time, logging, json
+import os, sqlite3, hashlib, threading, time, logging, json, re
 from io import BytesIO
 from datetime import datetime
 import redis
 import psutil
+from collections import OrderedDict
 
 app = Flask(__name__)
 app.logger.setLevel(logging.INFO)
 
-DATA_DIR = '/data'
+# ─────────────────────────────────────────────────────────────────────────────
+# Configuration
+# ─────────────────────────────────────────────────────────────────────────────
+def _env_bool(name: str, default: bool = False) -> bool:
+    v = os.environ.get(name)
+    if v is None:
+        return default
+    return v.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except Exception:
+        return default
+
+
+DATA_DIR  = os.environ.get("FTS_DATA_DIR", "/data")
+PORT      = int(os.environ.get("PORT", "5100"))
 os.makedirs(DATA_DIR, exist_ok=True)
 
-DB_FILE  = os.path.join(DATA_DIR, 'node_meta.db')
-_db_lock = threading.Lock()
+DB_FILE   = os.path.join(DATA_DIR, 'node_meta.db')
+_db_lock  = threading.Lock()
 
-# Node identity environment variables
-NODE_URL = os.environ.get("NODE_URL", "http://localhost:5100")
+NODE_URL  = os.environ.get("NODE_URL", f"http://localhost:{PORT}")
 REDIS_HOST = os.environ.get("REDIS_HOST", "localhost")
 REDIS_PORT = int(os.environ.get("REDIS_PORT", 6379))
+DISABLE_BACKGROUND = _env_bool("FTS_DISABLE_BACKGROUND", False)
 
 # Rolling average latency tracking for telemetry
 _latency_lock = threading.Lock()
 _latencies = []
 
-from collections import OrderedDict
+# In-memory RAM Cache for Intelligent Hot-Tiering (LRU, item + byte bounded)
+MAX_RAM_CACHE_ITEMS  = _env_int("MAX_RAM_CACHE_ITEMS", 100)
+MAX_RAM_CACHE_BYTES  = _env_int("MAX_RAM_CACHE_BYTES", 268435456)  # 256 MiB
+_ram_cache           = OrderedDict()
+_ram_cache_bytes     = 0
+_cache_lock          = threading.Lock()
 
-# In-memory RAM Cache for Intelligent Hot-Tiering (LRU Eviction, max 100 items)
-MAX_RAM_CACHE_ITEMS = 100
-_ram_cache  = OrderedDict()
-_cache_lock = threading.Lock()
-
-# Redis reconnect lock — prevents multiple threads racing to reset r_client
+# Redis reconnect lock
 _redis_lock = threading.Lock()
+
+# Request-signing verification middleware (coordinator -> node)
+try:
+    from node import security as node_security  # package mode
+except ImportError:  # container-standalone: python app.py from node/ dir
+    import security as node_security  # type: ignore  # noqa: E402
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Redis Client
@@ -53,10 +83,22 @@ def get_redis_client():
     except Exception:
         return None
 
+
 r_client = get_redis_client()
 
+
 # ─────────────────────────────────────────────────────────────────────────────
-# Upgrade 4 — SQLite Metadata
+# Request signing middleware
+# ─────────────────────────────────────────────────────────────────────────────
+@app.before_request
+def _verify_signed_request():
+    result = node_security.verify_signed_request()
+    if result is not None:
+        return result
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# SQLite Metadata
 # ─────────────────────────────────────────────────────────────────────────────
 def get_db():
     conn = sqlite3.connect(DB_FILE, check_same_thread=False)
@@ -65,6 +107,7 @@ def get_db():
     conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA temp_store=MEMORY;")
     return conn
+
 
 def init_db():
     with _db_lock:
@@ -82,67 +125,108 @@ def init_db():
         conn.commit()
         conn.close()
 
+
 init_db()
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Telemetry Streaming Daemon
 # ─────────────────────────────────────────────────────────────────────────────
 def telemetry_publisher():
-    """Background thread that streams node performance metrics to Redis every 5 seconds."""
-    time.sleep(5)  # wait for system initialization
+    """Background thread that streams node performance metrics to Redis every 5s."""
+    if DISABLE_BACKGROUND:
+        return
+    time.sleep(5)
     while True:
-        # FIX Bug 9: reconnect under _redis_lock so this thread and the retrieve()
-        # route don't race to reset r_client simultaneously.
         global r_client
         if not r_client:
             with _redis_lock:
-                if not r_client:          # double-checked under lock
+                if not r_client:
                     r_client = get_redis_client()
 
         try:
-            # 1. Gather Resource Metrics (with fallbacks)
             try:
                 cpu  = psutil.cpu_percent()
                 ram  = psutil.virtual_memory().percent
                 disk = psutil.disk_usage(DATA_DIR).percent
             except Exception:
-                # Fallback to realistic base metrics if psutil struggles inside docker-slim
-                cpu  = 15.0
-                ram  = 45.0
-                disk = 30.0
+                cpu, ram, disk = 15.0, 45.0, 30.0
 
-            # 2. Gather DB stats
-            conn        = get_db()
+            conn = get_db()
             count       = conn.execute("SELECT COUNT(*) as c FROM files").fetchone()['c']
             total_bytes = conn.execute("SELECT SUM(size) as s FROM files").fetchone()['s'] or 0
             conn.close()
 
-            # 3. Calculate latency average
             with _latency_lock:
                 avg_lat = sum(_latencies) / len(_latencies) if _latencies else 0.05
 
-            # Publish payload to Redis Pub/Sub
+            with _cache_lock:
+                cache_items = len(_ram_cache)
+                cache_bytes = _ram_cache_bytes
+
             if r_client:
                 payload = {
-                    "node":        NODE_URL,
-                    "cpu":         cpu,
-                    "ram":         ram,
-                    "disk":        disk,
-                    "latency":     avg_lat,
-                    "file_count":  count,
-                    "total_bytes": total_bytes
+                    "node": NODE_URL, "cpu": cpu, "ram": ram, "disk": disk,
+                    "latency": avg_lat, "file_count": count, "total_bytes": total_bytes,
+                    "cache_items": cache_items, "cache_bytes": cache_bytes,
                 }
                 r_client.publish("telemetry_channel", json.dumps(payload))
         except Exception as e:
-            app.logger.error("Telemetry publisher encountered error: %s", e)
+            app.logger.error("Telemetry publisher error: %s", e)
 
         time.sleep(5)
 
-t = threading.Thread(target=telemetry_publisher, daemon=True)
-t.start()
+
+if not DISABLE_BACKGROUND:
+    t = threading.Thread(target=telemetry_publisher, daemon=True)
+    t.start()
+
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Store file on node
+# Helpers
+# ─────────────────────────────────────────────────────────────────────────────
+_SAFE_NAME = re.compile(r'[^A-Za-z0-9._-]')
+
+
+def _safe_filename(filename: str) -> str:
+    """Sanitize an uploaded filename to a single safe path component."""
+    name = os.path.basename(filename or "shard")
+    name = _SAFE_NAME.sub('_', name)
+    return name or "shard"
+
+
+def _cache_put(file_id: str, data: bytes) -> None:
+    global _ram_cache_bytes
+    with _cache_lock:
+        # evict LRU until within both bounds
+        while (_ram_cache and
+               (len(_ram_cache) >= MAX_RAM_CACHE_ITEMS or
+                _ram_cache_bytes + len(data) > MAX_RAM_CACHE_BYTES)):
+            _, old = _ram_cache.popitem(last=False)
+            _ram_cache_bytes -= len(old)
+        _ram_cache[file_id] = data
+        _ram_cache.move_to_end(file_id)
+        _ram_cache_bytes += len(data)
+
+
+def _cache_get(file_id: str):
+    with _cache_lock:
+        if file_id in _ram_cache:
+            _ram_cache.move_to_end(file_id)
+            return _ram_cache[file_id]
+    return None
+
+
+def _cache_remove(file_id: str) -> None:
+    global _ram_cache_bytes
+    with _cache_lock:
+        if file_id in _ram_cache:
+            _ram_cache_bytes -= len(_ram_cache[file_id])
+            _ram_cache.pop(file_id, None)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Store file on node (signed by coordinator)
 # ─────────────────────────────────────────────────────────────────────────────
 @app.route('/store', methods=['POST'])
 def store():
@@ -151,15 +235,14 @@ def store():
     if not file or not file_id:
         return jsonify({'error': 'Missing file or file_id'}), 400
 
-    filename = file.filename
+    filename = _safe_filename(file.filename)
     filepath = os.path.join(DATA_DIR, f"{file_id}_{filename}")
 
-    # Stream the file to disk in chunks and compute SHA256 simultaneously
     sha256 = hashlib.sha256()
     size = 0
     with open(filepath, 'wb') as out:
         while True:
-            chunk = file.read(65536)  # 64KB chunks
+            chunk = file.read(65536)
             if not chunk:
                 break
             out.write(chunk)
@@ -168,97 +251,65 @@ def store():
 
     checksum = sha256.hexdigest()
 
-    # Store metadata in SQLite atomically
     with _db_lock:
         conn = get_db()
         conn.execute('''
             INSERT INTO files (file_id, filename, path, size, checksum, stored_at)
             VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(file_id) DO UPDATE SET
-                path=excluded.path,
-                size=excluded.size,
-                checksum=excluded.checksum,
-                stored_at=excluded.stored_at
+                path=excluded.path, size=excluded.size,
+                checksum=excluded.checksum, stored_at=excluded.stored_at
         ''', (file_id, filename, filepath, size, checksum,
               datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S')))
         conn.commit()
         conn.close()
 
-    # Clear cached entry if updated
-    with _cache_lock:
-        _ram_cache.pop(file_id, None)
+    _cache_remove(file_id)
 
     return jsonify({
-        'status':   'stored',
-        'file':     filename,
-        'size':     size,
-        'checksum': checksum
+        'status': 'stored', 'file': filename, 'size': size, 'checksum': checksum
     }), 200
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Retrieve file (with Intelligent Caching / Hot Tiering)
+# Retrieve file (RAM hot tier + disk + SHA-256 verify)
 # ─────────────────────────────────────────────────────────────────────────────
 @app.route('/store/<file_id>', methods=['GET'])
 def retrieve(file_id):
     start_time = time.time()
-    
-    conn = get_db()
-    row  = conn.execute(
-        "SELECT * FROM files WHERE file_id=?", (file_id,)
-    ).fetchone()
-    conn.close()
 
+    conn = get_db()
+    row = conn.execute("SELECT * FROM files WHERE file_id=?", (file_id,)).fetchone()
+    conn.close()
     if not row:
         return jsonify({'error': 'File not found'}), 404
 
-    # 1. Try to fetch from RAM cache first (Hot Storage)
-    with _cache_lock:
-        in_cache = file_id in _ram_cache
-        if in_cache:
-            file_data = _ram_cache[file_id]
-            _ram_cache.move_to_end(file_id)  # Touch item for LRU ordering
-
-    if in_cache:
-        # Stream from memory buffer (RAM retrieval)
+    # 1. RAM cache (hot tier)
+    file_data = _cache_get(file_id)
+    if file_data is not None:
         elapsed = time.time() - start_time
         with _latency_lock:
             _latencies.append(elapsed)
             if len(_latencies) > 20:
                 _latencies.pop(0)
-        return send_file(
-            BytesIO(file_data),
-            download_name=row['filename'],
-            as_attachment=True
-        )
+        return send_file(BytesIO(file_data), download_name=row['filename'], as_attachment=True)
 
-    # 2. Check if file exists on disk
+    # 2. Disk
     if not os.path.exists(row['path']):
         return jsonify({'error': 'File missing on disk'}), 503
 
-    # Read file from disk
     with open(row['path'], 'rb') as f:
         file_bytes = f.read()
 
-    # Verify SHA256 integrity
     sha256 = hashlib.sha256()
     sha256.update(file_bytes)
     actual_checksum = sha256.hexdigest()
-    
     if actual_checksum != row['checksum']:
-        app.logger.error(
-            "Integrity failure for %s: expected %s got %s",
-            file_id, row['checksum'], actual_checksum
-        )
+        app.logger.error("Integrity failure for %s: expected %s got %s",
+                         file_id, row['checksum'], actual_checksum)
         return jsonify({'error': 'File corrupted — checksum mismatch'}), 500
 
-    # 3. Intelligent Tiering Decision: if the AI has flagged this file_id as hot
-    #    (analyzer.py writes file_id into 'hot_files' set after HOT_TIER_THRESHOLD downloads)
-    #    promote it to in-process RAM cache for sub-millisecond future retrieval.
-    with _redis_lock:
-        if not r_client:
-            r_client = get_redis_client()
-        
+    # 3. Hot-tier promotion (analyzer marks file_id in 'hot_files' set)
     is_hot = False
     if r_client:
         try:
@@ -268,33 +319,37 @@ def retrieve(file_id):
             pass
 
     if is_hot:
-        with _cache_lock:
-            _ram_cache[file_id] = file_bytes
-            _ram_cache.move_to_end(file_id)
-            if len(_ram_cache) > MAX_RAM_CACHE_ITEMS:
-                _ram_cache.popitem(last=False)  # Evict least recently used file
+        _cache_put(file_id, file_bytes)
         app.logger.info("Intelligent Tiering: Promoted file %s to RAM cache.", row['filename'])
 
-    # FIX Bug 10: removed time.sleep(0.05) artificial disk latency — it ran
-    # on every disk-read retrieve path and skewed AI latency predictions with
-    # synthetic delay that doesn't reflect real network or disk performance.
     elapsed = time.time() - start_time
     with _latency_lock:
         _latencies.append(elapsed)
         if len(_latencies) > 20:
             _latencies.pop(0)
 
-    if is_hot:
-        return send_file(
-            BytesIO(file_bytes),
-            download_name=row['filename'],
-            as_attachment=True
-        )
-    return send_file(
-        row['path'],
-        download_name=row['filename'],
-        as_attachment=True
-    )
+    return send_file(BytesIO(file_bytes), download_name=row['filename'], as_attachment=True)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Delete shard (GC / rekey cleanup, signed)
+# ─────────────────────────────────────────────────────────────────────────────
+@app.route('/store/<file_id>', methods=['DELETE'])
+def delete_store(file_id):
+    with _db_lock:
+        conn = get_db()
+        row = conn.execute("SELECT path FROM files WHERE file_id=?", (file_id,)).fetchone()
+        if row:
+            conn.execute("DELETE FROM files WHERE file_id=?", (file_id,))
+            conn.commit()
+        conn.close()
+    _cache_remove(file_id)
+    try:
+        if row and os.path.exists(row['path']):
+            os.remove(row['path'])
+    except Exception as e:
+        app.logger.warning("Delete disk file %s failed: %s", file_id, e)
+    return jsonify({'status': 'deleted', 'file_id': file_id}), 200
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -302,8 +357,6 @@ def retrieve(file_id):
 # ─────────────────────────────────────────────────────────────────────────────
 @app.route('/checkpoint', methods=['POST'])
 def checkpoint():
-    # FIX Bug 9: json is already imported at the top of the file; the duplicate
-    # 'import json' inside this function was redundant — removed.
     timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
     ckpt_file = os.path.join(DATA_DIR, f"checkpoint_{timestamp}.json")
 
@@ -313,31 +366,27 @@ def checkpoint():
 
     snapshot = {
         row['file_id']: {
-            'filename':  row['filename'],
-            'path':      row['path'],
-            'size':      row['size'],
-            'checksum':  row['checksum'],
-            'stored_at': row['stored_at']
-        }
-        for row in rows
+            'filename': row['filename'], 'path': row['path'],
+            'size': row['size'], 'checksum': row['checksum'],
+            'stored_at': row['stored_at'],
+        } for row in rows
     }
     with open(ckpt_file, 'w') as f:
         json.dump(snapshot, f, indent=2)
 
     return jsonify({
-        'status':    'checkpoint saved',
-        'file':      ckpt_file,
-        'timestamp': timestamp,
-        'files':     len(snapshot)
+        'status': 'checkpoint saved', 'file': ckpt_file,
+        'timestamp': timestamp, 'files': len(snapshot)
     })
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Health check & stats
+# Health & stats
 # ─────────────────────────────────────────────────────────────────────────────
 @app.route('/health')
 def health():
     return 'OK', 200
+
 
 @app.route('/metrics')
 def metrics():
@@ -346,10 +395,11 @@ def metrics():
     count = conn.execute("SELECT COUNT(*) as c FROM files").fetchone()['c']
     total = conn.execute("SELECT SUM(size) as s FROM files").fetchone()['s'] or 0
     conn.close()
-    
+
     with _cache_lock:
         cache_count = len(_ram_cache)
-        
+        cache_bytes = _ram_cache_bytes
+
     metrics_text = (
         f"# HELP fts_node_shards_total Total storage shards stored\n"
         f"# TYPE fts_node_shards_total counter\n"
@@ -360,12 +410,15 @@ def metrics():
         f"# HELP fts_node_ram_cache_items RAM cache items count\n"
         f"# TYPE fts_node_ram_cache_items gauge\n"
         f'fts_node_ram_cache_items{{node="{NODE_URL}"}} {cache_count}\n'
+        f"# HELP fts_node_ram_cache_bytes RAM cache bytes used\n"
+        f"# TYPE fts_node_ram_cache_bytes gauge\n"
+        f'fts_node_ram_cache_bytes{{node="{NODE_URL}"}} {cache_bytes}\n'
     )
     return Response(metrics_text, mimetype="text/plain; version=0.0.4; charset=utf-8")
 
 
 def main():
-    app.run(host='0.0.0.0', port=5100, threaded=True)
+    app.run(host='0.0.0.0', port=PORT, threaded=True)
 
 
 if __name__ == '__main__':

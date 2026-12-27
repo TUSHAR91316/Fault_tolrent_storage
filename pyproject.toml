@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fault-tolerant-storage"
-version = "1.0.0"
-description = "Enterprise Fault-Tolerant Distributed Storage System with Reed-Solomon Erasure Coding, Zero-Trust AES-256-GCM Encryption, and Hybrid AI Threat Intelligence"
+version = "2.0.0"
+description = "FaultTolerant Storage v2: content-addressed, deduplicated chunk store with vectorized Reed-Solomon, quorum writes, zero-trust service mesh, tamper-evident audit, and MLOps-grade AI"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT"
@@ -32,7 +32,8 @@ dependencies = [
     "scikit-learn>=1.3.0",
     "reedsolo>=1.7.0",
     "cryptography>=41.0.0",
-    "prometheus-client>=0.19.0"
+    "prometheus-client>=0.19.0",
+    "joblib>=1.3.0"
 ]
 
 [project.scripts]
@@ -43,6 +44,10 @@ fts-analyzer = "ai.analyzer:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["coordinator*", "node*", "ai*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
 
 [project.urls]
 Homepage = "https://github.com/TUSHAR91316/Fault_tolrent_storage"

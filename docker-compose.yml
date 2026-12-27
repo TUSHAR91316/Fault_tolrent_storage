@@ -13,6 +13,7 @@ services:
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - FTS_MODEL_DIR=/data/models
     depends_on:
       - redis
     volumes:
@@ -26,6 +27,9 @@ services:
       - NODE_URLS=http://node1:5100,http://node2:5100,http://node3:5100
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - FTS_CLUSTER_SECRET=${FTS_CLUSTER_SECRET:-fts-dev-cluster-secret}
+      - FTS_STRICT_AUTH=0
+      - AI_ANALYZER_URL=http://ai-analyzer:5200
     depends_on:
       - redis
       - node1
@@ -41,6 +45,8 @@ services:
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - FTS_CLUSTER_SECRET=${FTS_CLUSTER_SECRET:-fts-dev-cluster-secret}
+      - PORT=5100
       - NODE_URL=http://node1:5100
     depends_on:
       - redis
@@ -54,6 +60,8 @@ services:
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - FTS_CLUSTER_SECRET=${FTS_CLUSTER_SECRET:-fts-dev-cluster-secret}
+      - PORT=5100
       - NODE_URL=http://node2:5100
     depends_on:
       - redis
@@ -67,6 +75,8 @@ services:
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - FTS_CLUSTER_SECRET=${FTS_CLUSTER_SECRET:-fts-dev-cluster-secret}
+      - PORT=5100
       - NODE_URL=http://node3:5100
     depends_on:
       - redis

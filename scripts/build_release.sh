@@ -11,9 +11,9 @@ python3 -m build
 
 echo ""
 echo "2. Building Multi-Stage Production Docker Images..."
-docker build -t tushar/fts-coordinator:latest -t tushar/fts-coordinator:v1.0.0 ./coordinator
-docker build -t tushar/fts-node:latest -t tushar/fts-node:v1.0.0 ./node
-docker build -t tushar/fts-ai-analyzer:latest -t tushar/fts-ai-analyzer:v1.0.0 ./ai
+docker build -t tushar/fts-coordinator:latest -t tushar/fts-coordinator:v2.0.0 ./coordinator
+docker build -t tushar/fts-node:latest -t tushar/fts-node:v2.0.0 ./node
+docker build -t tushar/fts-ai-analyzer:latest -t tushar/fts-ai-analyzer:v2.0.0 ./ai
 
 echo ""
 echo "============================================================"

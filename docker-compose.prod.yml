@@ -5,6 +5,7 @@ services:
     image: redis:7-alpine
     container_name: fts-redis
     restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
     ports:
       - "6379:6379"
     healthcheck:
@@ -17,6 +18,8 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+    volumes:
+      - redis_data:/data
 
   ai-analyzer:
     build:
@@ -30,6 +33,10 @@ services:
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - FTS_MODEL_DIR=/data/models
+      - FTS_AUTO_RETRAIN=1
+      - FTS_DRIFT_THRESHOLD=1.0
+      - FTS_THREAT_THRESHOLD=0.6
     depends_on:
       redis:
         condition: service_healthy
@@ -54,6 +61,12 @@ services:
       - NODE_URLS=http://node1:5100,http://node2:5100,http://node3:5100
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - FTS_DATA_DIR=/data
+      - FTS_CLUSTER_SECRET=${FTS_CLUSTER_SECRET:-fts-dev-cluster-secret}
+      - FTS_STRICT_AUTH=${FTS_STRICT_AUTH:-0}
+      - FTS_DEDUP=1
+      - FTS_MAX_UPLOAD_BYTES=0
+      - AI_ANALYZER_URL=http://ai-analyzer:5200
     depends_on:
       redis:
         condition: service_healthy
@@ -83,6 +96,10 @@ services:
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - FTS_DATA_DIR=/data
+      - FTS_CLUSTER_SECRET=${FTS_CLUSTER_SECRET:-fts-dev-cluster-secret}
+      - PORT=5100
+      - MAX_RAM_CACHE_BYTES=268435456
       - NODE_URL=http://node1:5100
     depends_on:
       redis:
@@ -107,6 +124,10 @@ services:
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - FTS_DATA_DIR=/data
+      - FTS_CLUSTER_SECRET=${FTS_CLUSTER_SECRET:-fts-dev-cluster-secret}
+      - PORT=5100
+      - MAX_RAM_CACHE_BYTES=268435456
       - NODE_URL=http://node2:5100
     depends_on:
       redis:
@@ -131,6 +152,10 @@ services:
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      - FTS_DATA_DIR=/data
+      - FTS_CLUSTER_SECRET=${FTS_CLUSTER_SECRET:-fts-dev-cluster-secret}
+      - PORT=5100
+      - MAX_RAM_CACHE_BYTES=268435456
       - NODE_URL=http://node3:5100
     depends_on:
       redis:
@@ -149,3 +174,4 @@ volumes:
   node2_data:
   node3_data:
   ai_data:
+  redis_data:
